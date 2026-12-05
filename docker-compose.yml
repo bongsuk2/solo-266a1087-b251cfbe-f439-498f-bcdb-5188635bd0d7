@@ -1,0 +1,102 @@
+# GSB 双上联 UDP 转发器 —— Docker Compose 编排
+#
+#   docker compose up --build            # 启动 forwarder + 两路 UDP 接收端
+#   docker compose --profile demo up --build   # 额外启动遥测发生器持续打流
+#
+# 端口：
+#   8000/tcp  FastAPI 控制面（/docs 交互式文档）
+#   5000/udp  设备遥测入口（按来源 IP:端口 区分流）
+#   8081/tcp  uplink-a 接收端 HTTP（实收顺序查询）   9001/udp  uplink-a UDP 接收
+#   8082/tcp  uplink-b 接收端 HTTP                    9002/udp  uplink-b UDP 接收
+
+services:
+  forwarder:
+    build: .
+    image: gsb-dual-uplink:latest
+    container_name: gsb-forwarder
+    environment:
+      INGEST_HOST: "0.0.0.0"
+      INGEST_PORT: "5000"
+      # 线路 A（默认/轮选第一路）
+      LINK_A_ID: "A"
+      LINK_A_HOST: "uplink-a"
+      LINK_A_UDP_PORT: "9001"
+      LINK_A_HTTP_URL: "http://uplink-a:8081"
+      # 线路 B
+      LINK_B_ID: "B"
+      LINK_B_HOST: "uplink-b"
+      LINK_B_UDP_PORT: "9002"
+      LINK_B_HTTP_URL: "http://uplink-b:8082"
+      # 恢复后：队列清空且空闲多久才重新选路（秒）
+      IDLE_TIMEOUT: "5"
+      REBALANCE_INTERVAL: "0.25"
+      FLOW_QUEUE_MAX: "10000"
+      GATE_INITIALLY_PAUSED: "false"
+    ports:
+      - "8000:8000"
+      - "5000:5000/udp"
+    depends_on:
+      - uplink-a
+      - uplink-b
+    restart: unless-stopped
+
+  uplink-a:
+    image: gsb-dual-uplink:latest
+    build: .
+    container_name: gsb-uplink-a
+    command:
+      - uvicorn
+      - app.receiver:app
+      - --host
+      - "0.0.0.0"
+      - --port
+      - "8081"
+    environment:
+      RECEIVER_LINK: "A"
+      RECEIVER_UDP_PORT: "9001"
+    ports:
+      - "8081:8081"
+      - "9001:9001/udp"
+    restart: unless-stopped
+
+  uplink-b:
+    image: gsb-dual-uplink:latest
+    build: .
+    container_name: gsb-uplink-b
+    command:
+      - uvicorn
+      - app.receiver:app
+      - --host
+      - "0.0.0.0"
+      - --port
+      - "8082"
+    environment:
+      RECEIVER_LINK: "B"
+      RECEIVER_UDP_PORT: "9002"
+    ports:
+      - "8082:8082"
+      - "9002:9002/udp"
+    restart: unless-stopped
+
+  # 可选：持续产生设备遥测的演示客户端（不参与自动实测）
+  device-sim:
+    image: gsb-dual-uplink:latest
+    build: .
+    profiles: ["demo"]
+    container_name: gsb-device-sim
+    command:
+      - python
+      - scripts/telemetry_client.py
+      - --host
+      - forwarder
+      - --port
+      - "5000"
+      - --flows
+      - "3"
+      - --per-flow
+      - "0"
+      - --interval
+      - "1.0"
+    depends_on:
+      - forwarder
+    restart: unless-stopped
