@@ -21,6 +21,11 @@ def make_settings(idle_timeout: float = 0.2, interval: float = 0.05) -> Settings
         flow_queue_max=1000,
         trace_max=1000,
         gate_initially_paused=False,
+        diag_host="127.0.0.1",
+        diag_udp_port=9100,
+        diag_http_url="http://127.0.0.1:8083",
+        diag_ack_bind_host="127.0.0.1",
+        diag_ack_bind_port=0,
         links=(
             LinkEndpoint("A", "127.0.0.1", 9001, "http://127.0.0.1:8081"),
             LinkEndpoint("B", "127.0.0.1", 9002, "http://127.0.0.1:8082"),

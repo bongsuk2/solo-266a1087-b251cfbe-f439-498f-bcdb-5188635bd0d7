@@ -8,6 +8,8 @@
 #   5000/udp  设备遥测入口（按来源 IP:端口 区分流）
 #   8081/tcp  uplink-a 接收端 HTTP（实收顺序查询）   9001/udp  uplink-a UDP 接收
 #   8082/tcp  uplink-b 接收端 HTTP                    9002/udp  uplink-b UDP 接收
+#   8083/tcp  独立诊断接收端 HTTP（样本/暂停/恢复）   9100/udp  旁路镜像接收（诊断端）
+#   9200/udp  转发器接收诊断端 ACK 的本地端口
 
 services:
   forwarder:
@@ -27,6 +29,13 @@ services:
       LINK_B_HOST: "uplink-b"
       LINK_B_UDP_PORT: "9002"
       LINK_B_HTTP_URL: "http://uplink-b:8082"
+      # 旁路采样的独立诊断接收端
+      DIAG_HOST: "diag"
+      DIAG_UDP_PORT: "9100"
+      DIAG_HTTP_URL: "http://diag:8083"
+      # 转发器接收诊断端 ACK 的本地 UDP 端口（容器内固定 9200）
+      DIAG_ACK_BIND_HOST: "0.0.0.0"
+      DIAG_ACK_BIND_PORT: "9200"
       # 恢复后：队列清空且空闲多久才重新选路（秒）
       IDLE_TIMEOUT: "5"
       REBALANCE_INTERVAL: "0.25"
@@ -35,9 +44,11 @@ services:
     ports:
       - "8000:8000"
       - "5000:5000/udp"
+      - "9200:9200/udp"
     depends_on:
       - uplink-a
       - uplink-b
+      - diag
     restart: unless-stopped
 
   uplink-a:
@@ -76,6 +87,28 @@ services:
     ports:
       - "8082:8082"
       - "9002:9002/udp"
+    restart: unless-stopped
+
+  # 独立诊断接收端：接收旁路镜像，逐包回 ACK，支持暂停模拟“诊断端卡住”
+  diag:
+    image: gsb-dual-uplink:latest
+    build: .
+    container_name: gsb-diag
+    command:
+      - uvicorn
+      - app.receiver:app
+      - --host
+      - "0.0.0.0"
+      - --port
+      - "8083"
+    environment:
+      RECEIVER_MODE: "diag"
+      RECEIVER_LINK: "DIAG"
+      RECEIVER_UDP_PORT: "9100"
+      DIAG_BACKLOG_MAX: "20000"
+    ports:
+      - "8083:8083"
+      - "9100:9100/udp"
     restart: unless-stopped
 
   # 可选：持续产生设备遥测的演示客户端（不参与自动实测）

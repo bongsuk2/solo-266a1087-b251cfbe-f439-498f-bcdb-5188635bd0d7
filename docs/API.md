@@ -196,11 +196,146 @@ curl -s http://127.0.0.1:8000/api/received | jq '.links.A.order[-5:]'
 ### `POST /api/forward/reset`
 
 清空转发器全部流表、轨迹与计数，线路复位为 up、闸门复位为放行
-（不影响接收端记录，需配合 `/api/receivers/reset` 使用）。
+（不影响接收端记录，也不停止正在进行的采样；需配合 `/api/receivers/reset` 使用）。
 
 ---
 
-## 6. 端到端操作示例（curl + 客户端）
+## 6. 旁路采样（按来源地址+端口选流，同一时间只采一条）
+
+把某条流**成功交给生产 UDP 套接字**的报文复制到**独立诊断接收端**，仅用于诊断，
+不影响生产转发。所有采样状态都在转发器进程内维护。
+
+### `POST /api/sampling/start`
+
+启动一条流的采样。请求体：
+
+```json
+{"source_ip": "127.0.0.1", "source_port": 46399, "max_bytes": 10000}
+```
+
+- `source_ip` + `source_port` 即转发器识别的流 key（与 `GET /api/flows` 中 `key` 相同）。
+- `max_bytes` 为本次采样的**字节上限**：排队中与已发送未确认的镜像副本**共同占用**，
+  ACK 确认后释放；空间不足时直接舍弃副本并记录缺失序号。
+- 已有活动采样会话时返回 `409`（同一时间只允许一条采样）。
+- ACK 监听端口绑定失败等启动错误返回 `422`。
+
+响应（采样中状态）：
+
+```json
+{
+  "ok": true,
+  "sampling": {
+    "session_id": "s1796398000123-1",
+    "flow_key": "127.0.0.1:46399",
+    "source": {"ip": "127.0.0.1", "port": 46399},
+    "diag_target": {"host": "diag", "udp_port": 9100, "http_url": "http://diag:8083"},
+    "max_bytes": 10000,
+    "active": true,
+    "candidates": 7,                 // 采样窗口内成功转发的报文数
+    "confirmed_count": 0,
+    "missing_count": 0,
+    "missing": {"space": [], "mirror_error": []},
+    "budget": {
+      "max_bytes": 10000,
+      "used_bytes": 742,             // 排队中 + 已发送未确认
+      "remaining_bytes": 9258,
+      "pending": 0, "inflight": 7,
+      "peak_used_bytes": 742
+    },
+    "counters": {"enqueued": 7, "acked_total": 0,
+                 "unknown_acks_ignored": 0, "mirror_send_errors": 0},
+    "confirmed": []
+  }
+}
+```
+
+### `GET /api/sampling`
+
+- **采样中**：返回当前会话实时状态（结构同上）。
+- **停采后**：`{"active": false, "frozen": true, "last_report": {...冻结报告...}}`。
+- 从未采样：`{"active": false, "frozen": false, "last_report": null}`。
+- `late_acks_ignored_total` / `foreign_acks_ignored_total` 为采样器级计数：
+  前者是停采后收到的旧会话 ACK，后者是无活动会话时收到的外来 ACK；二者都不会
+  改变任何冻结报告。
+
+### `POST /api/sampling/stop`
+
+**立即**停止并冻结报告；不会等待未确认副本。响应 `{"ok": true, "report": {...}}`：
+
+```json
+{
+  "session_id": "s1796398000123-1",
+  "frozen": true,
+  "active": false,
+  "candidates": 7,
+  "confirmed_count": 0,
+  "missing_count": 7,
+  "missing": {"space": [], "unconfirmed": [1,2,3,4,5,6,7], "mirror_error": []},
+  "confirmed": [],
+  "confirmed_seqs": [],
+  "peak_used_bytes": 742,
+  "used_bytes_at_stop": 742
+}
+```
+
+- `missing.unconfirmed`：停采瞬间**已发出但尚未 ACK**（含仍排在镜像 worker 队列里）
+  的流内序号，一律视为缺失。
+- `missing.space`：因字节上限不足而舍弃副本的序号。
+- `missing.mirror_error`：镜像发送失败（诊断端目标不可达等）的序号。
+- 停采后到达的 ACK **不会**改变该报告（`/api/sampling/report` 返回同一冻结内容），
+  且新会话使用新 `session_id`，旧 ACK 不会被下一次采样计入。
+
+### `GET /api/sampling/samples`
+
+已确认样本，采样中实时返回、停采后返回冻结内容。每条样本保留：
+
+```json
+{
+  "token": 5, "flow_seq": 5, "bytes": 57,
+  "egress": {"link": "B", "host": "127.0.0.1", "udp_port": 9002},   // 实际出口
+  "forwarded_at": 1796398123.4, "confirmed_at": 1796398123.5,
+  "raw_b64": "eyJmbG93IjoiU0FNUC...=="                             // 原始字节（base64）
+}
+```
+
+另含 `missing_space` / `missing_mirror_error`（以及停采后 `missing_unconfirmed`），
+便于直接查看“采样中已确认的样本和因空间不足而缺失的序号”。
+
+### `GET /api/sampling/report`
+
+最近一次冻结报告：`{"report": {...}, "frozen": true}`；从未采样时 `report=null`。
+
+### 独立诊断接收端（`diag` 服务，`app.receiver` 的 diag 模式）
+
+| 接口 | 说明 |
+| --- | --- |
+| `GET /health` | 诊断端健康、`ack_count`、积压与样本计数 |
+| `GET /samples?session=&limit=` | 已处理并已 ACK 的镜像样本（含 `raw`、`egress`、`flow_seq`） |
+| `GET /received` | 已处理样本的到达顺序（与普通接收端结构兼容） |
+| `GET /diag/status` | `paused`、`backlog`、`backlog_peak`、`ack_count`、`sample_count` |
+| `POST /diag/pause` | **模拟诊断端卡住**：仍收包但只进有界积压、不回 ACK |
+| `POST /diag/resume` | 恢复处理积压并按序回 ACK（对已停会话即迟到 ACK） |
+| `POST /reset` | 清空诊断端样本与计数 |
+
+### 演示脚本
+
+```bash
+# 诊断端卡住 → 生产照常 → 停采冻结 → 迟到 ACK 无效 → 新采样不计旧 ACK
+python3 scripts/sampling_demo.py --api-base http://127.0.0.1:8000 \
+    --diag-base http://127.0.0.1:8083
+```
+
+### 字节上限的取舍语义（重要）
+
+- 预算按**原始载荷字节数**计（空载荷按 1 字节），镜像信封的 JSON 开销不计。
+- 副本从入队到 ACK 确认期间一直占用预算，因此诊断端卡住时预算会逐步耗尽；
+  此后新报文的副本被舍弃并记录到 `missing.space`，**生产转发不受任何影响**。
+- 镜像 worker 用独立 UDP socket + 独立任务；生产 worker 只做一次同步入队/预算检查，
+  从不等待镜像发送或 ACK。
+
+---
+
+## 7. 端到端操作示例（curl + 客户端）
 
 ```bash
 API=http://127.0.0.1:8000
@@ -230,4 +365,4 @@ curl -s $API/api/flows | jq '.flows[] | {key, home_link, active_link}'
 ```
 
 一键示例脚本（覆盖全部接口）：`bash scripts/api_examples.sh`。
-自动化实测（39 项断言）：`python3 scripts/e2e_test.py`。
+自动化实测（含采样场景共 59 项断言）：`python3 scripts/e2e_test.py`。

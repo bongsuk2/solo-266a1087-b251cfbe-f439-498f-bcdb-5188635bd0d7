@@ -49,4 +49,20 @@ echo; echo "### 10) 单独切换闸门的另一种写法"
 $CURL -X POST "$API/api/gate" -H 'Content-Type: application/json' -d '{"paused": true}' | j
 $CURL -X POST "$API/api/gate" -H 'Content-Type: application/json' -d '{"paused": false}' | j
 
+echo; echo "### 11) 旁路采样：诊断端卡住时转发照常、停采冻结"
+DIAG="${DIAG_BASE:-http://127.0.0.1:8083}"
+echo "采样端点："
+echo "  POST /api/sampling/start   {source_ip, source_port, max_bytes}   （同一时间仅一条）"
+echo "  GET  /api/sampling         采样中预算/确认/缺失；停采后返回冻结报告"
+echo "  POST /api/sampling/stop    立即冻结报告，未确认序号列入 missing.unconfirmed"
+echo "  GET  /api/sampling/samples 已确认样本（原始字节 raw_b64 / 流内序号 / 实际出口）"
+echo "  GET  /api/sampling/report  最近一次冻结报告"
+echo "诊断端（独立接收端）：GET $DIAG/health | /samples | /diag/status"
+echo "                      POST /diag/pause 模拟卡住 | POST /diag/resume 恢复并回迟到 ACK"
+
+echo; echo "完整可复现的演示（真实设备流 + 诊断端卡住 + 停采冻结 + 迟到 ACK 无效）："
+"${PYTHON:-python3}" scripts/sampling_demo.py \
+  --api-base "$API" --diag-base "$DIAG" \
+  ${INGEST_HOST:+--ingest-host "$INGEST_HOST"} ${INGEST_PORT:+--ingest-port "$INGEST_PORT"}
+
 echo; echo "示例完成。"

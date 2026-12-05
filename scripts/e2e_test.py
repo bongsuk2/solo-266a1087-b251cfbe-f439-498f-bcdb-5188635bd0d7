@@ -23,6 +23,7 @@ import argparse
 import json
 import socket
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from collections import Counter
@@ -175,6 +176,141 @@ def discover_new_key(api: str, before: set[str], timeout: float = 10.0) -> str:
 
 
 # --------------------------------------------------------------------------- #
+# 旁路采样场景
+# --------------------------------------------------------------------------- #
+
+# 采样场景创建的客户端源，由 main 的 finally 统一关闭
+_E2E_SOURCES: list["FlowSource"] = []
+
+
+def count_flow_packets(api: str, flow_name: str) -> int:
+    snap = received_snapshot(api)
+    return len(flow_records(snap, flow_name))
+
+
+def _sampling_section(chk: Checker, api: str, diag: str, args) -> None:
+    """诊断端卡住 → 生产照常 → 停采冻结 → 迟到 ACK 无效 → 新采样不计旧 ACK。"""
+    chk.section("6b. 旁路采样：诊断端卡住时生产照常，停采冻结报告，迟到 ACK 无效")
+    try:
+        health = http_request("GET", f"{diag}/health", timeout=3)
+        diag_ok = health.get("mode") == "diag"
+    except Exception as exc:  # noqa: BLE001
+        chk.info(f"诊断端不可达（{exc}）；跳过采样场景")
+        return
+    if not diag_ok:
+        chk.check("诊断端以 diag 模式运行", False, str(health))
+        return
+    chk.check("独立诊断接收端以 diag 模式运行", True)
+
+    # 只清空诊断端样本/计数；生产接收端保留此前各阶段的实收记录
+    http_request("POST", f"{diag}/reset")
+
+    samp = FlowSource("SAMP", args.ingest_host, args.ingest_port, args.bind_host)
+    _E2E_SOURCES.append(samp)  # 由 main 的 finally 统一关闭
+    keys_before = flow_key_set(api)
+    samp.send(0)
+    samp_key = discover_new_key(api, keys_before)
+    chk.info(f"SAMP 服务端 key={samp_key}（客户端本地 {samp.key}）")
+
+    count = 6
+    max_bytes = 50_000
+    started = http_request("POST", f"{api}/api/sampling/start",
+                           {"source_ip": samp.sock.getsockname()[0],
+                            "source_port": samp.sock.getsockname()[1],
+                            "max_bytes": max_bytes})
+    s0 = started["sampling"]
+    chk.check("采样启动并绑定到来源 IP:端口", s0["flow_key"] == samp_key and s0["active"] is True,
+              str(s0))
+    chk.check("采样使用启动时给定的字节上限", s0["budget"]["max_bytes"] == max_bytes, str(s0["budget"]))
+    session1 = s0["session_id"]
+
+    try:
+        http_request("POST", f"{api}/api/sampling/start",
+                     {"source_ip": samp.sock.getsockname()[0],
+                      "source_port": samp.sock.getsockname()[1] + 1, "max_bytes": 100})
+        chk.check("同一时间只允许一条采样（第二条被 409 拒绝）", False, "second start accepted")
+    except urllib.error.HTTPError as exc:
+        chk.check("同一时间只允许一条采样（第二条被 409 拒绝）", exc.code == 409,
+                  f"status={exc.code}")
+
+    # 诊断端卡住
+    http_request("POST", f"{diag}/diag/pause")
+    for i in range(1, count):
+        samp.send(i)
+    t0 = time.monotonic()
+
+    def _prod_ready() -> bool:
+        return count_flow_packets(api, "SAMP") >= count
+
+    wait_for("诊断端卡住时生产仍收到全部报文", _prod_ready, timeout=args.wait_timeout)
+    elapsed = time.monotonic() - t0
+    recs = flow_records(received_snapshot(api), "SAMP")
+    chk.check(f"诊断端卡住时生产两路仍实收 {count} 包（{elapsed:.3f}s）", len(recs) == count,
+              str([(l, r.get("seq")) for l, r in recs]))
+    chk.check("生产侧序号 0..N-1 有序",
+              [r["seq"] for _, r in recs] == list(range(count)),
+              str([r.get("seq") for _, r in recs]))
+
+    st = http_request("GET", f"{api}/api/sampling")
+    chk.check("采样中状态为同一活动会话", st["active"] is True and st["session_id"] == session1,
+              str(st.get("session_id")))
+    chk.check("诊断端卡住时确认样本数为 0", st["confirmed_count"] == 0, str(st["confirmed_count"]))
+    chk.check("排队/未确认副本占用字节上限",
+              st["budget"]["used_bytes"] > 0 or len(st["missing"]["space"]) > 0,
+              str(st["budget"]))
+    diag_st = http_request("GET", f"{diag}/diag/status")
+    chk.check("诊断端卡住且确实积压了镜像",
+              diag_st["paused"] is True and diag_st["backlog"] > 0, str(diag_st))
+    chk.info(f"采样预算 {st['budget']}；诊断端 backlog={diag_st['backlog']} pending_ack=0")
+
+    # 停采冻结
+    report = http_request("POST", f"{api}/api/sampling/stop")["report"]
+    frozen_blob = json.dumps(report, sort_keys=True)
+    chk.check("停采立即返回冻结报告", report["frozen"] is True and report["active"] is False)
+    chk.check("停采时无已确认样本", report["confirmed_count"] == 0, str(report["confirmed_count"]))
+    chk.check("尚未确认的序号完整列为 missing.unconfirmed",
+              report["missing"]["unconfirmed"] == list(range(1, count)),
+              f"missing={report['missing']}")
+
+    # 诊断端恢复：迟到 ACK
+    resumed = http_request("POST", f"{diag}/diag/resume")
+    chk.check("诊断端恢复并处理积压镜像", resumed["drained"] > 0, str(resumed["drained"]))
+    time.sleep(0.4)
+    rep_now = http_request("GET", f"{api}/api/sampling/report")["report"]
+    chk.check("迟到 ACK 后冻结报告逐字节不变",
+              json.dumps(rep_now, sort_keys=True) == frozen_blob)
+    late = http_request("GET", f"{api}/api/sampling")["late_acks_ignored_total"]
+    chk.check("迟到 ACK 被计数并忽略", late >= resumed["drained"], f"late_ignored={late}")
+
+    # 新采样不计旧 ACK
+    started2 = http_request("POST", f"{api}/api/sampling/start",
+                            {"source_ip": samp.sock.getsockname()[0],
+                             "source_port": samp.sock.getsockname()[1],
+                             "max_bytes": 2000})
+    session2 = started2["sampling"]["session_id"]
+    chk.check("第二次采样使用新会话 id", session2 != session1)
+    samp.send(count)
+    wait_for("新会话确认 1 个样本",
+             lambda: http_request("GET", f"{api}/api/sampling")["confirmed_count"] >= 1,
+             timeout=args.wait_timeout)
+    live = http_request("GET", f"{api}/api/sampling")
+    raw_ok = all(len(c.get("raw_b64", "")) > 0 for c in live["confirmed"])
+    chk.check("新会话样本保留原始字节、序号、实际出口",
+              live["confirmed_count"] == 1 and raw_ok
+              and live["confirmed"][0]["egress"]["link"] in ("A", "B")
+              and live["confirmed"][0]["flow_seq"] == count,
+              str(live["confirmed"][:1]))
+    rep2 = http_request("POST", f"{api}/api/sampling/stop")["report"]
+    chk.check("新采样只确认新序号，旧会话迟到 ACK 未被计入",
+              rep2["confirmed_seqs"] == [count], str(rep2["confirmed_seqs"]))
+
+    # 采样结束后状态回到冻结报告
+    after = http_request("GET", f"{api}/api/sampling")
+    chk.check("停采后 /api/sampling 返回冻结报告",
+              after["active"] is False and after["frozen"] is True and after["last_report"])
+
+
+# --------------------------------------------------------------------------- #
 # 主场景
 # --------------------------------------------------------------------------- #
 
@@ -184,12 +320,16 @@ def main() -> int:
     parser.add_argument("--ingest-host", default="127.0.0.1")
     parser.add_argument("--ingest-port", type=int, default=5000)
     parser.add_argument("--bind-host", default="127.0.0.1")
+    parser.add_argument("--diag-base", default="http://127.0.0.1:8083",
+                        help="独立诊断接收端 HTTP（旁路采样用；不存在则跳过该节）")
     parser.add_argument("--wait-timeout", type=float, default=25.0)
     args = parser.parse_args()
 
     api = args.api_base.rstrip("/")
+    diag = args.diag_base.rstrip("/")
     chk = Checker()
     sources: list[FlowSource] = []
+    _E2E_SOURCES.clear()
 
     try:
         # ---- 0. 等待服务就绪 -------------------------------------------------
@@ -501,6 +641,9 @@ def main() -> int:
         gf_recs = flow_records(received_snapshot(api), "GF")
         chk.check("放行后 GF-0 实收一次", len(gf_recs) == 1 and gf_recs[0][1]["seq"] == 0, str(gf_recs))
 
+        # ---- 6b. 旁路采样：诊断端卡住时生产照常、停采冻结、迟到 ACK 无效 ----
+        _sampling_section(chk, api, diag, args)
+
         # ---- 7. 最终聚合视图 --------------------------------------------------
         chk.section("7. 接口返回两路接收端实收顺序（最终快照）")
         snap = received_snapshot(api)
@@ -530,6 +673,8 @@ def main() -> int:
         chk.check("场景执行（未预期异常）", False, repr(exc))
     finally:
         for src in sources:
+            src.close()
+        for src in _E2E_SOURCES:
             src.close()
 
     print("\n" + "=" * 64)

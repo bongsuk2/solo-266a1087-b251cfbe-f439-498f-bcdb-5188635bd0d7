@@ -55,6 +55,11 @@ class Settings:
     flow_queue_max: int          # 每条流的积压队列上限（报文数）
     trace_max: int               # 转发侧发送轨迹保留条数
     gate_initially_paused: bool  # 启动时是否默认暂停出包
+    diag_host: str               # 独立诊断接收端（旁路镜像的 UDP 目标）
+    diag_udp_port: int
+    diag_http_url: str           # 诊断接收端查询地址（文档/演示用）
+    diag_ack_bind_host: str      # 转发器接收诊断端 ACK 的本地地址
+    diag_ack_bind_port: int      # 0 = 由系统分配（测试用）；Compose 显式暴露
     links: tuple[LinkEndpoint, ...]
 
     @classmethod
@@ -81,5 +86,10 @@ class Settings:
             flow_queue_max=_env_int("FLOW_QUEUE_MAX", 10000),
             trace_max=_env_int("TRACE_MAX", 5000),
             gate_initially_paused=_env_bool("GATE_INITIALLY_PAUSED", False),
+            diag_host=_env_str("DIAG_HOST", "127.0.0.1"),
+            diag_udp_port=_env_int("DIAG_UDP_PORT", 9100),
+            diag_http_url=_env_str("DIAG_HTTP_URL", "http://127.0.0.1:8083"),
+            diag_ack_bind_host=_env_str("DIAG_ACK_BIND_HOST", "0.0.0.0"),
+            diag_ack_bind_port=_env_int("DIAG_ACK_BIND_PORT", 9200),
             links=links,
         )

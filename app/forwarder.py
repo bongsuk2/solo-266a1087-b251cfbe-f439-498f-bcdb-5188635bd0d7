@@ -33,6 +33,7 @@ from dataclasses import dataclass, field
 from typing import Any, Protocol
 
 from .config import LinkEndpoint, Settings
+from .sampler import Sampler
 
 log = logging.getLogger("gsb.forwarder")
 
@@ -178,9 +179,13 @@ class IngestProtocol(asyncio.DatagramProtocol):
 # --------------------------------------------------------------------------- #
 
 class Forwarder:
-    def __init__(self, settings: Settings, sender: Sender | None = None) -> None:
+    def __init__(self, settings: Settings, sender: Sender | None = None,
+                 sampler: Sampler | None = None) -> None:
         self.settings = settings
         self.sender: Sender = sender or UdpLinkSender()
+        # 旁路采样器独立于生产发送路径：生产 worker 成功发送后只做一次 O(1) 复制，
+        # 采样侧发送失败/诊断端卡住都不会阻塞或影响生产转发。
+        self.sampler: Sampler = sampler or Sampler(settings)
 
         self.links: dict[str, LinkState] = {ep.id: LinkState(endpoint=ep) for ep in settings.links}
         self.link_order: list[str] = [ep.id for ep in settings.links]
@@ -254,6 +259,7 @@ class Forwarder:
                 except (asyncio.CancelledError, Exception):  # noqa: BLE001
                     pass
         self.sender.close()
+        await self.sampler.close()
         self._started = False
 
     # ------------------------------------------------------------------ #
@@ -489,6 +495,22 @@ class Forwarder:
             flow.last_sent_at = time.monotonic()
             flow.last_link = link_id
             self.stats.sent += 1
+            # 仅在“成功交给生产 UDP 套接字”之后才复制镜像；镜像开销恒定且
+            # 采样器内部从不抛异常，绝不影响生产转发。
+            try:
+                self.sampler.forwarded(
+                    flow.key,
+                    pkt.flow_seq,
+                    pkt.data,
+                    {
+                        "link": link_id,
+                        "host": link.endpoint.host,
+                        "udp_port": link.endpoint.udp_port,
+                    },
+                )
+            except Exception:  # noqa: BLE001 - 采样旁路失败不得影响生产
+                log.exception("sampler.forwarded failed for flow=%s seq=%d",
+                              flow.key, pkt.flow_seq)
 
         flow.backlog = max(0, flow.backlog - 1)
         if flow.backlog == 0:
@@ -601,4 +623,5 @@ class Forwarder:
                 "flows_migrated": self.stats.flows_migrated,
                 "flows_rerouted": self.stats.flows_rerouted,
             },
+            "sampling": self.sampler.summary(),
         }

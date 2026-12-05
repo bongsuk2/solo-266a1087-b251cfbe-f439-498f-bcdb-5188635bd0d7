@@ -21,6 +21,7 @@ from pydantic import BaseModel, Field
 
 from .config import Settings
 from .forwarder import Forwarder
+from .sampler import AlreadySamplingError, NoActiveSamplingError, SamplingStartError
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 log = logging.getLogger("gsb.control")
@@ -55,6 +56,12 @@ app = FastAPI(
 
 class GateBody(BaseModel):
     paused: bool = Field(..., description="true=暂停出包（积包）；false=放行")
+
+
+class SamplingStartBody(BaseModel):
+    source_ip: str = Field(..., description="要采样的流来源 IPv4 地址")
+    source_port: int = Field(..., ge=1, le=65535, description="要采样的流来源端口（与 IP 共同标识一条流）")
+    max_bytes: int = Field(..., gt=0, description="本次采样的字节上限（排队+未确认镜像共同占用）")
 
 
 # --------------------------------------------------------------------------- #
@@ -119,6 +126,11 @@ async def root() -> dict[str, Any]:
             "GET  /api/received",
             "POST /api/receivers/reset",
             "POST /api/forward/reset",
+            "POST /api/sampling/start",
+            "POST /api/sampling/stop",
+            "GET  /api/sampling",
+            "GET  /api/sampling/samples",
+            "GET  /api/sampling/report",
         ],
     }
 
@@ -239,3 +251,59 @@ async def get_received() -> dict[str, Any]:
 async def reset_receivers() -> dict[str, Any]:
     """清空两路接收端的实收记录（便于分阶段实测）。"""
     return await _gather_receiver("/reset", method="POST")
+
+
+# --------------------------------------------------------------------------- #
+# 旁路采样：按来源 IP+端口选流，同一时间只采一条
+# --------------------------------------------------------------------------- #
+
+@app.post("/api/sampling/start", tags=["sampling"])
+async def sampling_start(body: SamplingStartBody) -> dict[str, Any]:
+    """启动一条流的旁路采样。
+
+    - 只镜像**成功交给生产 UDP 套接字**的报文；诊断端卡住不影响转发；
+    - ``max_bytes`` 为本次采样的字节上限，排队中与已发送未确认的镜像副本共同占用，
+      空间不足时舍弃副本并记录缺失序号；
+    - 已有活动采样会话时返回 409（同一时间只采一条）。
+    """
+    try:
+        status = await forwarder.sampler.start_session(
+            body.source_ip, body.source_port, body.max_bytes
+        )
+    except AlreadySamplingError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except SamplingStartError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    return {"ok": True, "sampling": status}
+
+
+@app.post("/api/sampling/stop", tags=["sampling"])
+async def sampling_stop() -> dict[str, Any]:
+    """停止采样并立即返回冻结报告：尚未确认的序号列为 ``missing.unconfirmed``。
+
+    迟到 ACK 不会改变该报告，也不会被下一次采样计入。
+    """
+    try:
+        report = forwarder.sampler.stop_session()
+    except NoActiveSamplingError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    return {"ok": True, "report": report}
+
+
+@app.get("/api/sampling", tags=["sampling"])
+async def sampling_status() -> dict[str, Any]:
+    """采样状态：活动中返回实时预算/确认/缺失；停采后返回冻结报告。"""
+    return forwarder.sampler.status()
+
+
+@app.get("/api/sampling/samples", tags=["sampling"])
+async def sampling_samples() -> dict[str, Any]:
+    """已确认样本（含原始字节 ``raw_b64``、流内序号、实际出口）与缺失序号。"""
+    return forwarder.sampler.samples()
+
+
+@app.get("/api/sampling/report", tags=["sampling"])
+async def sampling_report() -> dict[str, Any]:
+    """最近一次采样的冻结报告；从未采样时 ``report=null``。"""
+    report = forwarder.sampler.last_report
+    return {"report": report, "frozen": report is not None}

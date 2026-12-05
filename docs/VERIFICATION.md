@@ -1,4 +1,4 @@
-# 验证记录（2026-12-04）
+# 验证记录（2026-12-05 更新：新增旁路采样）
 
 ## 环境
 
@@ -6,11 +6,13 @@
 - 沙箱内**没有安装 Docker 守护进程**（`docker`/`podman`/`dockerd` 均不存在，
   无 `/run/docker.sock`），因此无法在本环境实际执行 `docker compose up --build`。
 - 为完成“实测”，使用项目**同一份应用代码、同一组 uvicorn 入口与等价拓扑**，
-  以三个独立进程运行（`scripts/local_stack.sh`）：
+  以四个独立进程运行（`scripts/local_stack.sh`）：
   - `app.receiver:app` 链路 A：UDP `0.0.0.0:9001` + HTTP `127.0.0.1:8081`
   - `app.receiver:app` 链路 B：UDP `0.0.0.0:9002` + HTTP `127.0.0.1:8082`
-  - `app.control:app`：HTTP `127.0.0.1:8000` + UDP 入口 `0.0.0.0:5000`，
-    线路指向 `127.0.0.1:9001/9002`，接收端查询指向 `127.0.0.1:8081/8082`，
+  - `app.receiver:app` **诊断端**（`RECEIVER_MODE=diag`）：UDP `9100` + HTTP `8083`
+  - `app.control:app`：HTTP `127.0.0.1:8000` + UDP 入口 `0.0.0.0:5000` +
+    ACK 接收 `127.0.0.1:9200`，线路指向 `127.0.0.1:9001/9002`，
+    接收端查询指向 `127.0.0.1:8081/8082`，诊断端指向 `127.0.0.1:9100`，
     `IDLE_TIMEOUT=2`、`REBALANCE_INTERVAL=0.2`（与 Compose 仅超时参数不同）。
 - 依赖装在临时 venv（`/tmp/gsbvenv`）：fastapi 0.115.6、uvicorn 0.34.0、
   pydantic 2.14.4、pytest 8.3.4、httpx 0.28.1、pyflakes、pyyaml。
@@ -20,95 +22,118 @@
 | 检查 | 命令 | 结果 |
 | --- | --- | --- |
 | Python 编译 | `python -m py_compile app/*.py scripts/*.py tests/*.py` | 通过 |
-| 未用导入/明显问题 | `pyflakes app/ scripts/ tests/` | clean（修复 1 个未用 `sys` 导入后） |
+| 未用导入/明显问题 | `pyflakes app/ scripts/ tests/` | clean |
 | Shell 语法 | `bash -n scripts/local_stack.sh scripts/api_examples.sh` | 通过 |
-| Compose 配置 | `docker-compose -f docker-compose.yml config --quiet`（Compose v2.32.4 独立二进制，仅客户端校验） | `COMPOSE_CONFIG_VALID`，4 个服务与全部端口映射归一化正确 |
+| Compose 配置 | `docker-compose -f docker-compose.yml config --quiet`（Compose v2.32.4 独立二进制，仅客户端校验） | `COMPOSE_CONFIG_VALID`，4 个服务（`forwarder`/`uplink-a`/`uplink-b`/`diag`）与全部端口映射归一化正确 |
 
 > 说明：`docker compose config` 只做客户端解析/校验，不需要 daemon；
 > 镜像构建与 `compose up` 因环境无 Docker daemon 未执行（见 README“未完成/受限项”）。
 
-## 2. 单元 / API 测试：8 项全部通过
+## 2. 单元 / API 测试：18 项全部通过
 
 命令：`/tmp/gsbvenv/bin/python -m pytest tests/ -v`
 
 ```
 tests/test_api.py::test_control_api_routes_and_receiver_aggregation_degrades PASSED
 tests/test_api.py::test_receiver_records_real_udp_order PASSED
+tests/test_api.py::test_sampling_api_against_real_diag_receiver PASSED
 tests/test_forwarder.py::ForwarderCoreTests::test_all_links_down_buffers_then_drains_on_recovery_once PASSED
 tests/test_forwarder.py::ForwarderCoreTests::test_new_flows_round_robin_between_available_links PASSED
 tests/test_forwarder.py::ForwarderCoreTests::test_only_flows_on_failed_link_are_migrated PASSED
 tests/test_forwarder.py::ForwarderCoreTests::test_pause_accumulates_and_failover_moves_queue_once_in_order PASSED
 tests/test_forwarder.py::ForwarderCoreTests::test_recovery_keeps_current_link_until_drained_and_idle_timeout PASSED
 tests/test_forwarder.py::ForwarderCoreTests::test_reset_runtime_clears_state PASSED
-======================== 8 passed in 0.91s ========================
+tests/test_sampler.py::SamplerTests::test_budget_shared_by_pending_and_unconfirmed PASSED
+tests/test_sampler.py::SamplerTests::test_egress_reflects_actual_link_after_failover PASSED
+tests/test_sampler.py::SamplerTests::test_failed_production_send_is_not_mirrored PASSED
+tests/test_sampler.py::SamplerTests::test_late_ack_not_counted_in_next_session PASSED
+tests/test_sampler.py::SamplerTests::test_mirror_send_failure_marks_missing_and_frees_budget PASSED
+tests/test_sampler.py::SamplerTests::test_only_successful_packets_of_selected_flow_are_mirrored PASSED
+tests/test_sampler.py::SamplerTests::test_single_session_enforced PASSED
+tests/test_sampler.py::SamplerTests::test_stop_freezes_report_and_late_acks_are_inert PASSED
+tests/test_sampler.py::SamplerTests::test_stuck_diag_does_not_block_production PASSED
+======================== 18 passed in 1.51s ========================
 ```
 
-覆盖：轮选、暂停积包+故障迁移+每包一次+FIFO、恢复后空闲超时回切、
-只迁移故障线路流、双断缓冲与恢复后不重发、运行态重置、
-控制面路由与聚合降级、接收端真实 UDP 收包顺序与重置。
+新增 10 项采样测试覆盖：
 
-## 3. 端到端实测：39 项断言三次运行均全部通过
+| 测试 | 断言要点 |
+| --- | --- |
+| `only_successful_packets_of_selected_flow_are_mirrored` | 只镜像选中流且只镜像成功发送；`raw_b64` 可逐字节还原、`flow_seq`、`egress` 正确 |
+| `egress_reflects_actual_link_after_failover` | 故障迁移后镜像 `egress.link` 从 A 变 B |
+| `budget_shared_by_pending_and_unconfirmed` | 每包 2B、上限 10B → 0..4 占用、5..9 进 `missing.space`；ACK 后释放 |
+| `stuck_diag_does_not_block_production` | 镜像 worker 停止时生产 20 包全部发出、零错误 |
+| `stop_freezes_report_and_late_acks_are_inert` | 停采 `missing.unconfirmed=[0,1,2]`；迟到 ACK 后报告逐字节不变 |
+| `late_ack_not_counted_in_next_session` | 旧会话 ACK 不改变新会话确认/预算 |
+| `single_session_enforced` | 第二条 409；空闲 stop 报错；停止后可再开 |
+| `mirror_send_failure_marks_missing_and_frees_budget` | 镜像失败记 `missing.mirror_error` 且释放预算 |
+| `failed_production_send_is_not_mirrored` | 生产发送失败不产生镜像、不计候选 |
+| `test_sampling_api_against_real_diag_receiver`（API） | 真实 UDP 诊断端暂停→生产照常→停采冻结→恢复迟到 ACK 无效→新会话仅确认新样本 |
 
-命令（栈运行中）：
+## 3. 端到端实测：59 项断言全部通过
+
+命令（四进程栈运行中）：
 
 ```
 /tmp/gsbvenv/bin/python scripts/e2e_test.py
-# E2E 结果: PASS=39  FAIL=0   （退出码 0；三次运行结果一致）
+# E2E 结果: PASS=59  FAIL=0   （退出码 0）
 ```
 
-去色完整输出见 [`e2e-test-output.txt`](./e2e-test-output.txt)
-（最后一次运行；脚本通过流表差集发现转发器侧真实 flow key，
-因此在 Docker 发布端口经 NAT 时也能正确关联，回环直连时与客户端本地端口一致）。
-关键实测数据（三次运行计数完全一致）：
+去色完整输出见 [`e2e-test-output.txt`](./e2e-test-output.txt)。原 39 项行为断言
+（轮选/积包切换/恢复回切/交错/双向迁移/聚合）全部保留并通过；新增 20 项采样断言：
 
-- 共产生 7 条流、45 个报文；转发计数 `ingested=45, sent=45, send_errors=0,
-  dropped_queue_full=0`。
-- 两路接收端实收合计 19 + 26 = 45，与入站/发送完全对账。
-- **积包切换（A 断）**：暂停后 ACC 流积 8 包且接收端零实收；`POST /links/A/down`
-  后 ACC 立即从 A 迁到 B（同批 A 上的 BASE-F1 一并迁移，B 上的 BASE-F2 不动）；
-  放行后 8 包在 0.004s 内全部经 B 实收，序号严格 `0..7`，A 上无 ACC 包，
-  每序号在两路合计恰好 1 次；转发 trace 为 8 条 `ok=true`、全走 B。
-- **恢复回切**：A 恢复后 0.6s 采样内 ACC 仍走 B；在 `IDLE_TIMEOUT=2s` 满足后
-  巡检将其回切 A（轮询测得等待约 1.52s，叠加此前采样与巡检周期，与 2s 超时吻合）；
-  回切后 ACC-8 经 A 实收；全轨迹为 `0..7@B, 8@A`，无重复。
-- **交错**：IL1/IL2 各 10 包交替发送，两条流各自序号 `0..9` 完整有序；
-  发送轨迹中两流键交替切换 19 次。
-- **反向（B 断）**：BR 先在 B 收 0..3；暂停积 4..7；断 B 后 BR 与
-  BASE-F2、IL1（均在 B）迁 A，而 A 上的流（BASE-F1、ACC、IL2、GF 等）
-  迁移前后 active_link 完全不变；放行后 BR 4..7 在 A 有序，0..3 保留在 B；
-  B 恢复并空闲后 BR 回切 B，BR-8 经 B 实收且仅一次。
-- **闸门独立验证**：暂停时新流 GF 首包积压零实收，放行后 GF-0 实收一次。
-- **聚合接口**：`GET /api/received` 两路节点均 `ok=true`、`count == len(order)`，
-  顺序数组含 `index/ts/source/raw/flow/seq/label`。
+- 诊断端卡住时生产两路仍实收 6 包（0.003s），序号 `0..5` 有序；
+- 采样使用启动时给定的 `max_bytes`；第二条 start 返回 409；
+- 诊断端 `paused=true` 且积压 5 条镜像；采样中 `confirmed_count=0` 且
+  `used_bytes > 0`（排队+未确认占预算）；
+- 停采报告 `missing.unconfirmed == [1..5]`、`frozen=true`；
+- 恢复后迟到 ACK 不改变冻结报告（JSON 逐字节比对），`late_acks_ignored_total` 增长；
+- 新会话 id 不同、只确认新序号 `[6]`，旧 ACK 未计入；
+- 停采后 `GET /api/sampling` 返回 `frozen=true` + `last_report`。
 
-最终两路实收分布（第二次运行快照）：
+## 4. 旁路采样演示脚本：20 项断言全部通过
 
-| 接收端 | 包数 | 各流序号分布 |
-| --- | --- | --- |
-| A | 19 | BASE-F1:0-2；ACC:8；IL2:0-9；BR:4-7；GF:0 |
-| B | 26 | BASE-F2:0-2；ACC:0-7；IL1:0-9；BR:0-3,8 |
+命令：
 
-## 4. 配套脚本实测
+```
+/tmp/gsbvenv/bin/python scripts/sampling_demo.py
+# 采样演示结果: PASS=20  FAIL=0   （退出码 0）
+```
 
-- `scripts/telemetry_client.py --flows 2 --per-flow 3`：发出 6 包；
-  两个独立源端口分别被识别为 demo-0→A（seq 0,1,2）、demo-1→B（seq 0,1,2）。
-- `bash scripts/api_examples.sh`：对运行中的栈执行全部 curl 示例，退出码 0，
-  各接口返回符合文档（日志 `/tmp/gsb-stack/api-examples.log`）。
-- `scripts/local_stack.sh start/status/stop`：start 健康检查通过后正常退出；
-  status 正确报告三个 PID；stop 按进程组终止三进程，端口 8000/8081/8082
-  与 UDP 5000/9001/9002 全部释放，pidfile 清理。
+去色输出见 [`sampling-demo-output.txt`](./sampling-demo-output.txt)。关键实测数据：
 
-## 5. 未执行 / 受限项
+- 新流 `SAMP`（独立源端口）建流后被 `POST /api/sampling/start` 绑定；第二条被 409 拒绝；
+- `POST /diag/pause` 后诊断端 `paused=true`、`backlog=7`、`sample_count=0`、`ack_count=0`；
+- 同时生产两路接收端实收 8 包（`0..7` 有序，耗时 0.004s）——**诊断端卡住不影响生产**；
+- 采样中预算 `used_bytes=742/10000`（`inflight=7`，pending=0），确认数 0；
+- 停采冻结：`candidates=7`、`confirmed=0`、`missing.unconfirmed=[1..7]`；
+- `POST /diag/resume` 处理积压 7 条并回 ACK；冻结报告逐字节不变，迟到 ACK 计数增加；
+- 第二次采样：新会话 id，仅确认新序号 `[8]`，旧会话迟到 ACK 未计入。
+
+另手工实测**预算耗尽**场景（上限 200B，9 个约 105–114B 的报文，诊断端卡住）：
+仅 1 个副本入预算（`budget.used_bytes=114`，未确认），其余进 `missing.space=[2..9]`；
+停采报告 `missing={space:[2..9], unconfirmed:[1]}`；恢复回 ACK 后报告不变，迟到 ACK 计数 32。
+
+## 5. 配套脚本实测
+
+- `bash scripts/api_examples.sh`：对运行中的四进程栈执行全部 curl 示例（含新增采样
+  章节，末段调用 `scripts/sampling_demo.py`），退出码 0；采样演示 20/20 通过。
+- `scripts/local_stack.sh start/status/stop`：四进程（forwarder/diag/uplink-b/uplink-a）
+  健康检查通过；status 正确报告 4 个 PID；stop 按进程组终止，端口
+  8000/8081/8082/8083 与 UDP 5000/9001/9002/9100/9200 全部释放，pidfile 清理。
+- `scripts/telemetry_client.py --flows 2 --per-flow 3`：发出 6 包，仍按源端口分为两流。
+
+## 6. 未执行 / 受限项
 
 1. **未在本沙箱运行 `docker compose up --build`**：环境无 Docker/Podman 守护进程
-   且无 root 安装。Compose 文件已用 Compose v2 CLI 通过 `config` 校验；
-   镜像内运行的就是已实测的同一套代码与入口（依赖版本与本地 venv 一致）。
+   且无 root 安装。Compose 文件已用 Compose v2 CLI 通过 `config` 校验（新增 `diag`
+   服务与 `9200/udp` ACK 映射归一化正确）；镜像内运行的就是已实测的同一套代码与入口。
    在有 Docker 的主机上执行 `docker compose up --build` 即可按 README 复现。
-2. 未做真实网络故障（iptables/丢包/延迟）注入；“断链”是控制面模拟
-   （线路状态 + 路由迁移，不再向该线路发送），符合需求中“模拟一路断开和恢复”。
+2. 采样字节预算按**原始载荷字节**计，未计镜像信封 JSON 开销；诊断端长期卡住时
+   预算持续占用直至停采（符合“排队+未确认共用上限”的需求语义），未实现 ACK 超时
+   自动回收（以免把迟到 ACK 误当失败）。
+3. 未做真实网络故障（iptables/丢包/延迟）注入；“断链”是控制面模拟。
    UDP 本身不保证可靠传输；本方案在 compose/本机网络无丢包条件下做到
-   不重发、不复制、流内有序，接收端实收顺序即为最终核对依据。
-3. 未做高并发/长稳压测与队列满丢弃的压力测试（队列上限默认 10000，
-   满时计入 `dropped_queue_full` 并记日志，不阻塞事件循环）。
-4. API 未加鉴权（定位为厂区内网本地管理接口）；如需跨网段暴露应在前置网关
-   加认证/TLS。
+   不重发、不复制、流内有序。
+4. 未做高并发/长稳压测与队列满丢弃的压力测试。
+5. API 未加鉴权（定位为厂区内网本地管理接口）。

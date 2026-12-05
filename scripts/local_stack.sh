@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
-# 不依赖 Docker 的本地三进程验证栈（与 docker-compose.yml 相同的三个应用入口）：
+# 不依赖 Docker 的本地四进程验证栈（与 docker-compose.yml 相同的四个应用入口）：
 #   uplink-a  receiver  : UDP 9001 + HTTP 8081
 #   uplink-b  receiver  : UDP 9002 + HTTP 8082
-#   forwarder control  : HTTP 8000 + UDP ingest 5000
+#   diag      receiver  : UDP 9100 + HTTP 8083（旁路采样诊断端，可暂停）
+#   forwarder control  : HTTP 8000 + UDP ingest 5000 + ACK 9200
 #
 # 用法：
 #   PYTHON=/tmp/gsbvenv/bin/python scripts/local_stack.sh start
@@ -19,6 +20,8 @@ mkdir -p "$STATE_DIR"
 
 A_UDP="${A_UDP:-9001}"; A_HTTP="${A_HTTP:-8081}"
 B_UDP="${B_UDP:-9002}"; B_HTTP="${B_HTTP:-8082}"
+DIAG_UDP="${DIAG_UDP:-9100}"; DIAG_HTTP="${DIAG_HTTP:-8083}"
+ACK_PORT="${ACK_PORT:-9200}"
 API_PORT="${API_PORT:-8000}"; INGEST_PORT="${INGEST_PORT:-5000}"
 IDLE_TIMEOUT="${IDLE_TIMEOUT:-2}"
 
@@ -92,25 +95,30 @@ case "${1:-start}" in
       "$PYTHON" -m uvicorn app.receiver:app --host 127.0.0.1 --port "$A_HTTP"
     start_one uplink-b env RECEIVER_LINK=B RECEIVER_UDP_PORT="$B_UDP" \
       "$PYTHON" -m uvicorn app.receiver:app --host 127.0.0.1 --port "$B_HTTP"
+    start_one diag env RECEIVER_MODE=diag RECEIVER_LINK=DIAG RECEIVER_UDP_PORT="$DIAG_UDP" \
+      "$PYTHON" -m uvicorn app.receiver:app --host 127.0.0.1 --port "$DIAG_HTTP"
     wait_health "http://127.0.0.1:$A_HTTP/health" 40 || { echo "uplink-a not healthy"; exit 1; }
     wait_health "http://127.0.0.1:$B_HTTP/health" 40 || { echo "uplink-b not healthy"; exit 1; }
+    wait_health "http://127.0.0.1:$DIAG_HTTP/health" 40 || { echo "diag not healthy"; exit 1; }
     start_one forwarder env \
       INGEST_HOST=0.0.0.0 INGEST_PORT="$INGEST_PORT" \
       LINK_A_ID=A LINK_A_HOST=127.0.0.1 LINK_A_UDP_PORT="$A_UDP" LINK_A_HTTP_URL="http://127.0.0.1:$A_HTTP" \
       LINK_B_ID=B LINK_B_HOST=127.0.0.1 LINK_B_UDP_PORT="$B_UDP" LINK_B_HTTP_URL="http://127.0.0.1:$B_HTTP" \
+      DIAG_HOST=127.0.0.1 DIAG_UDP_PORT="$DIAG_UDP" DIAG_HTTP_URL="http://127.0.0.1:$DIAG_HTTP" \
+      DIAG_ACK_BIND_HOST=127.0.0.1 DIAG_ACK_BIND_PORT="$ACK_PORT" \
       IDLE_TIMEOUT="$IDLE_TIMEOUT" REBALANCE_INTERVAL=0.2 \
       "$PYTHON" -m uvicorn app.control:app --host 127.0.0.1 --port "$API_PORT"
     wait_health "http://127.0.0.1:$API_PORT/health" 60 || { echo "forwarder not healthy"; exit 1; }
     echo
-    status_one forwarder; status_one uplink-b; status_one uplink-a
+    status_one forwarder; status_one diag; status_one uplink-b; status_one uplink-a
     echo "control API ready: http://127.0.0.1:$API_PORT/docs"
     echo "run e2e: $PYTHON scripts/e2e_test.py --api-base http://127.0.0.1:$API_PORT"
     ;;
   stop)
-    stop_one forwarder; stop_one uplink-b; stop_one uplink-a
+    stop_one forwarder; stop_one diag; stop_one uplink-b; stop_one uplink-a
     ;;
   status)
-    status_one forwarder; status_one uplink-b; status_one uplink-a
+    status_one forwarder; status_one diag; status_one uplink-b; status_one uplink-a
     ;;
   *)
     echo "usage: $0 {start|stop|status}"; exit 2
